@@ -3,7 +3,8 @@
 Wikipedia Dataset Embedding Pipeline
 
 This script processes Wikipedia datasets, generates embeddings using Qwen3-Embedding-0.6B,
-and saves the results to parquet files for efficient storage and retrieval.
+and saves the results to Parquet and/or Lance format for efficient storage and retrieval.
+Lance format includes automatic vector indexing for fast similarity search.
 
 Requirements:
     - transformers>=4.51.0
@@ -11,6 +12,7 @@ Requirements:
     - datasets
     - pandas
     - pyarrow
+    - lancedb
     - tqdm
 """
 
@@ -21,6 +23,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
+import lancedb
 import pandas as pd
 import torch
 import torch.nn.functional as F
@@ -269,24 +272,30 @@ class WikipediaEmbeddingProcessor:
         id_column: str = "id",
         title_column: str = "title",
         add_instruction: bool = False,
-        chunk_size: int = 1000  # Smaller chunks to reduce memory usage
+        chunk_size: int = 1000,  # Smaller chunks to reduce memory usage
+        output_format: str = "parquet"  # "parquet", "lance", or "both"
     ) -> None:
         """
-        Process the entire dataset and save embeddings to parquet files.
-        
+        Process the entire dataset and save embeddings to parquet and/or lance files.
+
         Args:
             dataset: Dataset to process
-            output_dir: Directory to save parquet files
+            output_dir: Directory to save output files
             text_column: Column containing text data
             id_column: Column containing document IDs
             title_column: Column containing document titles
             add_instruction: Whether to add task instruction to texts
-            chunk_size: Number of samples per output file
+            chunk_size: Number of samples per output file (for parquet) or per batch write (for lance)
+            output_format: Output format - "parquet", "lance", or "both"
         """
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
-        
-        logger.info(f"Processing dataset and saving to {output_path}")
+
+        # Validate output format
+        if output_format not in ["parquet", "lance", "both"]:
+            raise ValueError(f"Invalid output_format: {output_format}. Must be 'parquet', 'lance', or 'both'")
+
+        logger.info(f"Processing dataset and saving to {output_path} (format: {output_format})")
         
         # Process dataset in batches WITHOUT using .map() to avoid loading everything
         processed_data = []
@@ -325,10 +334,13 @@ class WikipediaEmbeddingProcessor:
                 
                 # Save chunk when reaching chunk_size
                 if len(processed_data) >= chunk_size:
-                    self._save_chunk(processed_data, output_path, file_counter)
+                    if output_format in ["parquet", "both"]:
+                        self._save_chunk(processed_data, output_path, file_counter)
+                    if output_format in ["lance", "both"]:
+                        self._save_to_lance(processed_data, output_path)
                     processed_data = []  # Clear to free memory
                     file_counter += 1
-                    
+
                     # Force garbage collection
                     import gc
                     gc.collect()
@@ -355,25 +367,94 @@ class WikipediaEmbeddingProcessor:
         
         # Save remaining data
         if processed_data:
-            self._save_chunk(processed_data, output_path, file_counter)
-        
-        logger.info(f"Processing complete. Saved {file_counter + 1} parquet files.")
+            if output_format in ["parquet", "both"]:
+                self._save_chunk(processed_data, output_path, file_counter)
+            if output_format in ["lance", "both"]:
+                self._save_to_lance(processed_data, output_path)
+
+        if output_format == "parquet":
+            logger.info(f"Processing complete. Saved {file_counter + 1} parquet files.")
+        elif output_format == "lance":
+            logger.info(f"Processing complete. Saved to Lance database at {output_path}")
+        else:
+            logger.info(f"Processing complete. Saved {file_counter + 1} parquet files and Lance database.")
     
     def _save_chunk(
-        self, 
-        data: List[Dict], 
-        output_path: Path, 
+        self,
+        data: List[Dict],
+        output_path: Path,
         file_counter: int
     ) -> None:
         """Save a chunk of data to parquet file."""
         df = pd.DataFrame(data)
         filename = output_path / f"wikipedia_embeddings_chunk_{file_counter:04d}.parquet"
-        
+
         try:
             df.to_parquet(filename, index=False, engine='pyarrow')
             logger.info(f"Saved {len(data)} samples to {filename}")
         except Exception as e:
             logger.error(f"Failed to save chunk {file_counter}: {e}")
+
+    def _save_to_lance(
+        self,
+        data: List[Dict],
+        output_path: Path,
+        table_name: str = "wikipedia_embeddings",
+        index_metric: str = "cosine",
+        num_partitions: int = 256,
+        num_sub_vectors: int = 96
+    ) -> None:
+        """
+        Save data to Lance format with vector index on embeddings.
+
+        Args:
+            data: List of dictionaries containing id, title, text, and embedding
+            output_path: Path to Lance database directory
+            table_name: Name of the table in Lance database
+            index_metric: Distance metric for the index (cosine, l2, dot)
+            num_partitions: Number of IVF partitions for the index
+            num_sub_vectors: Number of sub-vectors for product quantization
+        """
+        try:
+            df = pd.DataFrame(data)
+
+            # Connect to Lance database (creates if doesn't exist)
+            db = lancedb.connect(str(output_path))
+
+            # Check if table exists
+            table_names = db.table_names()
+
+            if table_name in table_names:
+                # Append to existing table
+                table = db.open_table(table_name)
+                table.add(df)
+                logger.info(f"Appended {len(data)} samples to existing Lance table '{table_name}'")
+            else:
+                # Create new table
+                table = db.create_table(table_name, df)
+                logger.info(f"Created new Lance table '{table_name}' with {len(data)} samples")
+
+            # Create vector index on the embedding column
+            # Only create index if we have enough data (recommended: at least 256 rows)
+            row_count = table.count_rows()
+            if row_count >= num_partitions:
+                logger.info(f"Creating vector index on '{table_name}' with {row_count} rows...")
+                table.create_index(
+                    metric=index_metric,
+                    num_partitions=num_partitions,
+                    num_sub_vectors=num_sub_vectors,
+                    vector_column_name="embedding"
+                )
+                logger.info(f"Vector index created successfully on '{table_name}'")
+            else:
+                logger.info(
+                    f"Skipping index creation - table has {row_count} rows "
+                    f"(minimum {num_partitions} recommended)"
+                )
+
+        except Exception as e:
+            logger.error(f"Failed to save to Lance: {e}")
+            raise
 
 
 def main() -> None:
@@ -464,6 +545,14 @@ def main() -> None:
         help='Device to use (cuda/mps/cpu)'
     )
 
+    parser.add_argument(
+        '--output-format',
+        type=str,
+        default='parquet',
+        choices=['parquet', 'lance', 'both'],
+        help='Output format: "parquet" (default), "lance", or "both"'
+    )
+
     args = parser.parse_args()
     
     # Initialize processor
@@ -488,7 +577,8 @@ def main() -> None:
         output_dir=args.output_dir,
         text_column=args.text_column,
         add_instruction=args.add_instruction,
-        chunk_size=args.chunk_size
+        chunk_size=args.chunk_size,
+        output_format=args.output_format
     )
 
 
